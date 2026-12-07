@@ -27,9 +27,19 @@ RUN curl -s "https://get.sdkman.io" | bash
 ARG java_version="8.0.302-zulu"
 ENV JAVA_VERSION $java_version
 
+# SDKMAN! no longer serves GraalVM 20.3.6 (java11) and the GraalVM component catalog is gone,
+# so fetch the JDK and the native-image installable from the graalvm-ce-builds GitHub release.
+RUN if [ "$JAVA_VERSION" = "20.3.6.r11-grl" ]; then \
+      mkdir -p /opt/graalvm && \
+      curl -fsSL -o /tmp/graalvm.tar.gz https://github.com/graalvm/graalvm-ce-builds/releases/download/vm-20.3.6/graalvm-ce-java11-linux-amd64-20.3.6.tar.gz && \
+      tar -xzf /tmp/graalvm.tar.gz --no-same-owner -C /opt/graalvm --strip-components=1 && \
+      rm -f /tmp/graalvm.tar.gz && \
+      curl -fsSL -o /opt/native-image-installable.jar https://github.com/graalvm/graalvm-ce-builds/releases/download/vm-20.3.6/native-image-installable-svm-java11-linux-amd64-20.3.6.jar ; \
+    fi
+
 # Installing Java removing some unnecessary SDKMAN files
 RUN bash -c "source $HOME/.sdkman/bin/sdkman-init.sh && \
-    yes | sdk install java $JAVA_VERSION && \
+    if [ -d /opt/graalvm ]; then yes | sdk install java $JAVA_VERSION /opt/graalvm && ln -sfn $HOME/.sdkman/candidates/java/$JAVA_VERSION $HOME/.sdkman/candidates/java/current; else yes | sdk install java $JAVA_VERSION; fi && \
     rm -rf $HOME/.sdkman/archives/* && \
     rm -rf $HOME/.sdkman/tmp/*"
 
@@ -41,4 +51,4 @@ RUN yum clean all && \
     rm -rf /var/cache/yum
 
 # when the JDK is GraalVM install native-image
-RUN if [ -O /root/.sdkman/candidates/java/current/bin/gu ]; then /root/.sdkman/candidates/java/current/bin/gu install native-image; else echo "Not GraalVM, skip installation of native-image" ; fi
+RUN if [ -f /opt/native-image-installable.jar ]; then /root/.sdkman/candidates/java/current/bin/gu install -L /opt/native-image-installable.jar && rm -f /opt/native-image-installable.jar; elif [ -O /root/.sdkman/candidates/java/current/bin/gu ]; then /root/.sdkman/candidates/java/current/bin/gu install native-image; else echo "Not GraalVM, skip installation of native-image" ; fi

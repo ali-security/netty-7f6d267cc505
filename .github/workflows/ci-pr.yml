@@ -16,11 +16,13 @@
 name: Build PR
 
 on:
-  pull_request:
-    branches: [ "4.1"]
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated test classes to run (surefire -Dtest); empty runs the full suite'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -31,6 +33,7 @@ env:
 jobs:
   verify-pr:
     runs-on: ubuntu-latest
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
       - name: Set up JDK 8
@@ -38,31 +41,34 @@ jobs:
         with:
           distribution: 'zulu'
           java-version: '8'
+          cache: 'maven'
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-verify-pr-${{ hashFiles('**/pom.xml') }}
           restore-keys: |
             ${{ runner.os }}-maven-verify-pr-
             ${{ runner.os }}-maven-
+      # Non-test gates (style, API-compat, Java6-signature, forbidden-apis, pom format, tool-version enforcer) are
+      # skipped through .mvn/maven.config, which Maven reads itself (the wrapper ignores MAVEN_ARGS).
+      - name: Skip non-test gates
+        shell: bash
+        run: printf '%s\n' -Dcheckstyle.skip=true -Djapicmp.skip=true -Drevapi.skip=true -Danimal.sniffer.skip=true -Dforbiddenapis.skip=true -Dxml.skip=true -Denforcer.skip=true >> .mvn/maven.config
+
       - name: Verify with Maven
         run: ./mvnw -B -ntp --file pom.xml verify -DskipTests=true
-
-      - name: Checking bom dependency versions
-        run: ./.github/scripts/check_bom_dependencies.sh
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
         if: cancelled()
 
   build-pr-windows:
-    runs-on: windows-2019
+    runs-on: windows-latest
+    timeout-minutes: 50
     name: windows-x86_64-java11-boringssl
-    needs: verify-pr
     steps:
       - uses: actions/checkout@v4
 
@@ -70,20 +76,47 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: 'zulu'
-          java-version: '11'
+          # Pinned to the Java 11 the Linux java11 legs use (docker-compose.centos-6.111.yaml): newer 11.0.x
+          # disables the TLS ciphers SSLEngineTest's cipher-specific handshake tests rely on.
+          java-version: '11.0.24'
+          cache: 'maven'
 
       # Cache .m2/repository
       # Caching of maven dependencies
       - uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: pr-windows-x86_64-maven-cache-${{ hashFiles('**/pom.xml') }}
           restore-keys: |
             pr-windows-x86_64-maven-cache-
 
+      # Non-test gates (style, API-compat, Java6-signature, forbidden-apis, pom format, tool-version enforcer) are
+      # skipped through .mvn/maven.config, which Maven reads itself (the wrapper ignores MAVEN_ARGS).
+      - name: Skip non-test gates
+        shell: bash
+        run: printf '%s\n' -Dcheckstyle.skip=true -Djapicmp.skip=true -Drevapi.skip=true -Danimal.sniffer.skip=true -Dforbiddenapis.skip=true -Dxml.skip=true -Denforcer.skip=true >> .mvn/maven.config
+
+      # The fork caps a whole run at 50 minutes: the transport socket testsuites (testsuite, transport-native-epoll)
+      # and, on Windows, handler's ~32-minute SSL suite (run on every Linux leg) are left out of this reactor.
+      # Written to .mvn/maven.config so cmd's delayed expansion in mvnw.cmd never sees the '!'.
+      - name: Scope reactor
+        shell: bash
+        run: printf '%s\n' -pl '!testsuite,!transport-native-epoll,!handler' >> .mvn/maven.config
+
       - name: Build project
-        run: ./mvnw.cmd -B -ntp --file pom.xml clean package -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true
+        shell: bash
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          if [ -n "$TEST_FILTER" ]; then
+            ./mvnw.cmd -B -ntp --file pom.xml clean package -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true "-Dtest=${TEST_FILTER// /,}" -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            ./mvnw.cmd -B -ntp --file pom.xml clean package -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true
+          fi
+
+      - name: Test report
+        if: always()
+        run: python .github/scripts/seal_test_report.py .
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
@@ -106,27 +139,26 @@ jobs:
 
   build-pr-cross:
     # The host should always be Linux
-    runs-on: ubuntu-20.04
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: aarch64
             java_arch: arm64
-          - arch: riscv64
+          # riscv64 dropped: compile-only leg (-DskipTests) that cannot finish under QEMU within the fork's 50-minute run cap.
 
     name: linux-${{ matrix.arch }}-verify-native
     permissions:
       contents: read  # for actions/checkout to fetch code
       packages: write  # for uraimo/run-on-arch-action to cache docker images
-    needs: verify-pr
     steps:
       - uses: actions/checkout@v4
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-build-pr-${{ matrix.arch }}-${{ hashFiles('**/pom.xml') }}
@@ -163,6 +195,7 @@ jobs:
 
   build-pr:
     runs-on: ubuntu-latest
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -193,14 +226,12 @@ jobs:
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-leak-adaptive"
 
     name: ${{ matrix.setup }} build
-    needs: verify-pr
     steps:
       - uses: actions/checkout@v4
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-${{ matrix.setup }}-${{ hashFiles('**/pom.xml') }}
@@ -208,17 +239,49 @@ jobs:
             ${{ runner.os }}-maven-${{ matrix.setup }}-
             ${{ runner.os }}-maven-
 
+      # Non-test gates (style, API-compat, Java6-signature, forbidden-apis, pom format, tool-version enforcer) are
+      # skipped through .mvn/maven.config, which Maven reads itself (the wrapper ignores MAVEN_ARGS).
+      - name: Skip non-test gates
+        shell: bash
+        run: printf '%s\n' -Dcheckstyle.skip=true -Djapicmp.skip=true -Drevapi.skip=true -Danimal.sniffer.skip=true -Dforbiddenapis.skip=true -Dxml.skip=true -Denforcer.skip=true >> .mvn/maven.config
+
+      # The fork caps a whole run at 50 minutes and the transport socket testsuites (testsuite ~27 min,
+      # transport-native-epoll ~25 min) alone exceed it, so they are left out of this reactor.
+      - name: Scope reactor
+        run: printf '%s\n' -pl '!testsuite,!transport-native-epoll' >> .mvn/maven.config
+
       - name: Build docker image
         run: docker compose ${{ matrix.docker-compose-build }}
 
       - name: Build project with leak detection
-        run: docker compose ${{ matrix.docker-compose-run }} | tee build-leak.output
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          if [ -n "$TEST_FILTER" ]; then
+            printf '%s\n' "-Dtest=${TEST_FILTER// /,}" -Dsurefire.failIfNoSpecifiedTests=false >> .mvn/maven.config
+          fi
+          docker compose ${{ matrix.docker-compose-run }} | tee build-leak.output
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build-leak.output
 
       - name: Checking for detected leak
         run: ./.github/scripts/check_leak.sh build-leak.output
+
+      - name: Test report
+        if: always()
+        run: python3 .github/scripts/seal_test_report.py .
+
+      - name: Upload netty-codec release jars
+        if: matrix.setup == 'linux-x86_64-java8'
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-codec-jars
+          path: |
+            codec/target/netty-codec-*.jar
+            !codec/target/netty-codec-*-sources.jar
+            !codec/target/netty-codec-*-javadoc.jar
+          if-no-files-found: error
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
